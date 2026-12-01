@@ -20,6 +20,10 @@
     {"model": "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8", "params_b": 31.1},
     {"model": "google/gemma-4-31B-it", "params_b": 31.3, "box_format": "norm1000_yxyx"},
     {"model": "Qwen/Qwen3-VL-32B-Instruct-FP8", "params_b": 33.4},
+    {"model": "Qwen/Qwen2.5-VL-32B-Instruct-AWQ", "params_b": 33.5, "box_format": "abs_xyxy"},
+    {"model": "LGAI-EXAONE/EXAONE-4.5-33B-FP8", "params_b": 34.4, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}},
+    {"model": "Qwen/Qwen3-Omni-30B-A3B-Instruct", "params_b": 35.3, "vllm_args": ["--mm-encoder-attn-backend", "TORCH_SDPA"]},
+    {"model": "Qwen/Qwen3.5-35B-A3B-FP8", "params_b": 36.0, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}},
     {"model": "Qwen/Qwen3.6-35B-A3B-FP8", "params_b": 36.0, "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}},
     {"model": "OpenGVLab/InternVL3_5-38B-HF", "params_b": 38.4, "gpus": 2}
   ]

@@ -19,11 +19,11 @@ import vlm_test
 
 HERE = Path(__file__).resolve().parent
 # vlm_test options forwarded to every run.
-FORWARD = ["dataset", "dataset_dir", "data_root", "split", "limit", "seed", "max_side", "max_tokens",
-           "latency_images", "concurrency", "request_timeout", "max_model_len",
-           "gpu_memory_utilization", "startup_timeout", "hf_home", "hf_caches"]
+FORWARD = ["dataset", "dataset_dir", "data_root", "split", "limit", "seed", "max_side", "min_side", "question", "merge", "max_tokens",
+           "latency_images", "min_load_s", "concurrency", "request_timeout", "max_model_len",
+           "gpu_memory_utilization", "startup_timeout", "hf_home", "hf_caches", "ollama_models", "ollama_img"]
 # Those that don't affect the measurements.
-NOT_MEASURED = {"data_root", "startup_timeout", "hf_home", "hf_caches"}
+NOT_MEASURED = {"data_root", "startup_timeout", "hf_home", "hf_caches", "ollama_models", "ollama_img"}
 
 # (header, section, key, format)
 ACCURACY = {
@@ -33,7 +33,10 @@ ACCURACY = {
                   ("Class-agnostic F1@50", "accuracy", "class_agnostic_f1_50", ".3f"),
                   ("Mean IoU", "accuracy", "mean_iou_matched", ".3f"),
                   ("Count MAE", "accuracy", "count_mae", ".2f")],
-    "classification": [("Accuracy", "accuracy", "accuracy", ".3f"),
+    "classification": [("Clear accuracy", "accuracy", "accuracy_clear", ".3f"),
+                       ("Abstained on clear", "accuracy", "abstained_clear", ".3f"),
+                       ("Unclear recall", "accuracy", "unclear_recall", ".3f"),
+                       ("Accuracy", "accuracy", "accuracy", ".3f"),
                        ("Macro F1", "accuracy", "macro_f1", ".3f")],
 }
 HEALTH = [("Request errors", "health", "request_errors", "d"),
@@ -52,12 +55,16 @@ RESOURCES = [("GPUs", "info", "gpus", "d"), ("Weights GiB/GPU", "resources", "we
              ("CPU %", "resources", "cpu_mean_pct", ".0f"),
              ("Peak RAM GiB", "resources", "cpu_ram_peak_gib", ".1f"),
              ("Load s", "resources", "load_s", ".0f")]
+# Ollama runs: what the loaded model takes in memory, for sizing a local machine.
+LOCAL = [("Quant", "resources", "quantization", "s"), ("Loaded GiB", "resources", "loaded_gib", ".1f"),
+         ("On GPU GiB", "resources", "loaded_gpu_gib", ".1f"), ("Context", "resources", "context_length", "d")]
 
 
 def per_model_args(m):
     return {"model": m["model"], "gpus": m.get("gpus", 1),
             "box_format": m.get("box_format", vlm_test.BOX_FORMATS[0]),
             "extra_body": m.get("extra_body", {}), "vllm_args": m.get("vllm_args", []),
+            "backend": m.get("backend", "vllm"),
             "ignore": m.get("ignore", [])}
 
 
@@ -68,10 +75,13 @@ def load_result(path):
         return None
 
 
-def same_settings(result, args, m):
+def same_settings(result, args, m, data):
+    if result["info"].get("data") != data:
+        return False
     want = {**{k: getattr(args, k) for k in FORWARD if k not in NOT_MEASURED}, **per_model_args(m)}
     want.pop("ignore")
-    return all(result["settings"].get(k) == v for k, v in want.items())
+    have = {"backend": "vllm", **result["settings"]}  # runs from before --backend existed
+    return all(have.get(k) == v for k, v in want.items())
 
 
 def run_model(args, m, out, gpus):
@@ -125,22 +135,47 @@ def write_report(args, out, models, status):
     if entries:
         task = entries[0][1]["task"]
         main_key = "f150" if task == "detection" else "accuracy"
-        entries.sort(key=lambda e: -e[1]["accuracy"][main_key])
+        if "accuracy_clear" in entries[0][1]["accuracy"]:
+            main_key = "accuracy_clear"
+        entries.sort(key=lambda e: -(e[1]["accuracy"][main_key] or 0))
         first = entries[0][1]
         doc += [f"- **Data:** {task}, `{args.split}` split, {first['n_images']} images (seed {args.seed}), "
                 f"{len(first['classes'])} classes, longest side {args.max_side} px",
-                f"- **Hardware / server:** {first['info'].get('gpu', '?')}, vLLM {first['info'].get('vllm', '?')}",
+                f"- **Hardware / server:** {first['info'].get('gpu', '?')}, " + (f"Ollama {first['info']['ollama']}"
+                    if "ollama" in first["info"] else f"vLLM {first['info'].get('vllm', '?')}"),
                 "", "## Accuracy", "", table(entries, ACCURACY[task] + HEALTH), ""]
         if task == "detection":
             doc += ["F1/P/R are micro-averaged with class-aware matching at IoU 0.5. mAP is omitted because "
                     "VLMs give no confidence scores. Failed requests count as empty predictions.", ""]
+        else:
+            if main_key == "accuracy_clear":
+                doc += ["Clear accuracy leaves out crops labeled `unclear`; answering `unclear` on a clear "
+                        "crop counts as wrong. Breakdowns below cover clear crops only.", ""]
+            names = list(first["accuracy"]["groups"])
+            if names:
+                head = [f"{g} (n={first['accuracy']['groups'][g]['n']})" for g in names]
+                doc += ["### Accuracy by group", "", "| Model | " + " | ".join(head) + " |",
+                        "|" + "---|" * (len(names) + 1)]
+                doc += ["| " + " | ".join([m["model"]] + [f"{r['accuracy']['groups'][g]['accuracy']:.3f}"
+                                                         for g in names]) + " |" for m, r in entries] + [""]
+            doc += ["### Most common mistakes (label -> answer)", ""]
+            doc += [f"- **{m['model']}:** " + (", ".join(f"{k} ({n})" for k, n in
+                    list(r["accuracy"]["confusions"].items())[:6]) or "none") for m, r in entries] + [""]
+        if args.merge:
+            doc += [f"Scored as one class each: {args.merge.replace(',', ', ')}.", ""]
         doc += ["## Speed", "", table(entries, SPEED), "",
                 f"Latency, TTFT and decode: one request at a time (first {args.latency_images} images). "
-                f"Images/s and out tok/s: the rest at concurrency {args.concurrency}.", "",
+                f"Images/s and out tok/s: concurrency {args.concurrency} for at least {args.min_load_s:g} s, repeating "
+                "images (server caches off); repeats don't count toward accuracy.", "",
                 "## Resource usage", "", table(entries, RESOURCES), "",
-                "Measured during inference only. vLLM preallocates "
-                f"{args.gpu_memory_utilization:.0%} of GPU memory, so peak memory is similar for every model; "
-                "compare weights instead. GPU memory and power are summed over GPUs, utilization is averaged.", ""]
+                "Measured during the concurrent phase. GPU memory and power are summed over GPUs, utilization "
+                "is averaged. " + (f"vLLM preallocates {args.gpu_memory_utilization:.0%} of GPU memory, so its "
+                "peak memory is similar for every model; compare weights instead." if any(
+                    "vllm" in r["info"] for _, r in entries) else ""), "",
+                *(["## Memory when loaded (Ollama)", "", table([e for e in entries if e[1]["resources"].get("loaded_gib")], LOCAL), "",
+                   "Ollama's own figure for the loaded model: weights, vision encoder, KV cache for one request "
+                   "at the context shown, and compute buffers. Ollama loads only what it needs, so GPU memory "
+                   "above is meaningful too.", ""] if any(r["resources"].get("loaded_gib") for _, r in entries) else [])]
         header = ["model", "params_b"] + [c[0] for c in ACCURACY[task] + HEALTH + SPEED + RESOURCES]
         with open(out / "results.csv", "w", newline="") as f:
             w = csv.writer(f)
@@ -161,7 +196,7 @@ def write_report(args, out, models, status):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", required=True, help="output directory")
-    p.add_argument("--models-file", default=str(HERE / "vlm_models.json"))
+    p.add_argument("--models-file", default=os.environ.get("VLM_MODELS_FILE", str(HERE / "vlm_models.json")))
     p.add_argument("--models", help="comma-separated subset of model ids")
     p.add_argument("--max-params-b", type=float, default=60)
     p.add_argument("--model-timeout", type=int, default=5400, help="seconds per model, download included")
@@ -178,7 +213,9 @@ def main():
         if missing := want - {m["model"] for m in models}:
             sys.exit(f"not in {args.models_file} (or over --max-params-b): {sorted(missing)}")
         models = [m for m in models if m["model"] in want]
-    vlm_test.resolve_dataset(args)  # once, before any GPU time is spent
+    # Once, before any GPU time is spent.
+    samples = vlm_test.load_dataset(vlm_test.resolve_dataset(args), args.split)[2]
+    data = vlm_test.fingerprint(vlm_test.pick_samples(samples, args))
     if args.download_only:
         for m in models:
             try:
@@ -196,7 +233,7 @@ def main():
     for i, m in enumerate(models, 1):
         mdir = out / m["model"].replace("/", "__")
         old = load_result(mdir / "result.json")
-        if old and not args.force and same_settings(old, args, m):
+        if old and not args.force and same_settings(old, args, m, data):
             status[m["model"]] = ("ok", "")
             print(f"[{i}/{len(models)}] {m['model']}: already done", flush=True)
         else:

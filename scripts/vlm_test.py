@@ -14,7 +14,9 @@ disk (COCO for detection, folder-per-class for classification).
 import argparse
 import asyncio
 import base64
+import hashlib
 import io
+import itertools
 import json
 import os
 import random
@@ -60,7 +62,8 @@ def download_roboflow(spec, root):
             sys.exit(f"Roboflow {path}: HTTP {r.status_code}: {r.text[:300]}")
         return r.json()
 
-    ptype = get("/".join(parts[:2]))["project"]["type"]
+    # The version endpoint: the project one rejects header auth (404).
+    ptype = get("/".join(parts))["project"]["type"]
     if ptype in ("object-detection", "instance-segmentation"):
         fmt = "coco"
     elif ptype == "single-label-classification" or ptype == "classification":
@@ -105,6 +108,14 @@ def load_dataset(root, split):
                    for p in sorted((folder / c).iterdir()) if p.suffix.lower() in IMAGE_EXT]
         if not samples:
             sys.exit(f"no COCO annotations or class folders in {folder}")
+        # Optional per-image metadata (shirt_labels.py) for breakdowns.
+        meta_file = Path(root) / "meta.json"
+        meta = json.loads(meta_file.read_text()) if meta_file.exists() else {}
+        for s in samples:
+            if m := meta.get(s["path"].name):
+                px = m["long_px"]
+                size = "under 60 px" if px < 60 else "60-99 px" if px < 100 else "100+ px"
+                s["groups"] = [f"source {m['source']}", f"size {size}"]
         return "classification", classes, samples
     coco = json.loads(coco_file.read_text())
     used = {a["category_id"] for a in coco["annotations"]}
@@ -128,11 +139,25 @@ def load_dataset(root, split):
     return "detection", sorted(set(cats.values())), samples
 
 
-def encode_image(path, max_side):
+def fingerprint(samples):
+    """Changes when images or labels do, so a rerun doesn't reuse old results."""
+    data = [[s["id"], s.get("label"), s.get("gts")] for s in samples]
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()[:16]
+
+
+def pick_samples(samples, args):
+    samples.sort(key=lambda s: s["id"])
+    # Shuffled so a limited run, and the latency phase, isn't all one class.
+    random.Random(args.seed).shuffle(samples)
+    return samples[:args.limit] if args.limit else samples
+
+
+def encode_image(path, max_side, min_side=0):
     """JPEG data URL resized to max_side with sides rounded to multiples of 28, so
     Qwen2.5-VL's own resize is a no-op and its pixel coordinates match (w, h)."""
     img = Image.open(path).convert("RGB")
-    scale = min(1.0, max_side / max(img.size))
+    long = max(img.size)
+    scale = max_side / long if long > max_side else max(1.0, min_side / long)
     w, h = (max(56, int(s * scale / 28 + 0.5) * 28) for s in img.size)
     if (w, h) != img.size:
         img = img.resize((w, h), Image.BICUBIC)
@@ -143,10 +168,10 @@ def encode_image(path, max_side):
 
 # ---------------------------------------------------------------- prompt / parse
 
-def build_prompt(task, classes, box_format):
+def build_prompt(task, classes, box_format, question=None):
     names = ", ".join(json.dumps(c) for c in classes)
     if task == "classification":
-        return (f"Classify this image as exactly one of these classes: {names}.\n"
+        return (f"{question or 'Classify this image.'}\nAnswer with exactly one of: {names}.\n"
                 'Answer with JSON only: {"label": "<class>"}')
     key, coords = {
         "norm1000_xyxy": ("bbox_2d", "[x1, y1, x2, y2], integers normalized to 0-1000"),
@@ -281,14 +306,40 @@ def detection_metrics(rows, classes):
             "n_gt": n_gt, "n_pred": n_pred, "per_class": per_class}
 
 
-def classification_metrics(rows, classes):
+def merge_map(spec):
+    """"red+pink,white+gray" -> {"red": "red+pink", "pink": "red+pink", ...}"""
+    return {c: group for group in (spec or "").split(",") for c in group.split("+") if c}
+
+
+def classification_metrics(rows, classes, merge=None):
+    """Classes in a merge group count as the same answer; models still see them all."""
+    m = merge_map(merge)
+    rows = [{**r, "label": m.get(r["label"], r["label"]), "pred": m.get(r["pred"], r["pred"])} for r in rows]
+    classes = sorted({m.get(c, c) for c in classes})
     per_class = {}
     for c in classes:
         tp = sum(r["pred"] == c and r["label"] == c for r in rows)
         n_gt = sum(r["label"] == c for r in rows)
         per_class[c] = {**prf(tp, sum(r["pred"] == c for r in rows), n_gt), "n_gt": n_gt}
     present = [v["f1"] for v in per_class.values() if v["n_gt"]]
-    return {"accuracy": sum(r["pred"] == r["label"] for r in rows) / len(rows),
+    acc = lambda rs: sum(r["pred"] == r["label"] for r in rs) / len(rs) if rs else None
+    clear = [r for r in rows if r["label"] != "unclear"]
+    groups, confusions = {}, {}
+    for r in rows:
+        if r["pred"] != r["label"]:
+            k = f"{r['label']} -> {r['pred'] or 'invalid'}"
+            confusions[k] = confusions.get(k, 0) + 1
+    for r in clear:
+        for g in r.get("groups", []):
+            groups.setdefault(g, []).append(r)
+    extra = {}
+    if "unclear" in classes:
+        extra = {"accuracy_clear": acc(clear), "n_clear": len(clear),
+                 "abstained_clear": sum(r["pred"] == "unclear" for r in clear) / len(clear) if clear else None,
+                 "unclear_recall": acc([r for r in rows if r["label"] == "unclear"])}
+    return {**extra, "groups": {g: {"accuracy": acc(rs), "n": len(rs)} for g, rs in sorted(groups.items())},
+            "confusions": dict(sorted(confusions.items(), key=lambda kv: -kv[1])),
+            "accuracy": acc(rows),
             "macro_f1": sum(present) / len(present) if present else 0.0, "per_class": per_class}
 
 
@@ -412,24 +463,101 @@ class Server:
         kill_tree(self.proc.pid)
 
 
+class OllamaServer:
+    """`ollama serve` from OSC's container, for the quantized builds people run locally.
+    One request at a time (OLLAMA_NUM_PARALLEL=1), like a single local user."""
+
+    def __init__(self, model, args, gpus, log_path):
+        self.log_path = log_path
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.base = f"http://127.0.0.1:{port}"
+        Path(args.ollama_models).mkdir(parents=True, exist_ok=True)
+        env = {"OLLAMA_MODELS": args.ollama_models, "OLLAMA_HOST": f"127.0.0.1:{port}",
+               "OLLAMA_CONTEXT_LENGTH": str(args.max_model_len), "OLLAMA_NUM_PARALLEL": "1",
+               "OLLAMA_KEEP_ALIVE": "-1", "OLLAMA_FLASH_ATTENTION": "1",
+               "CUDA_VISIBLE_DEVICES": ",".join(gpus) or "-1"}
+        self.cmd = ["apptainer", "run", "--nv", "--cleanenv",
+                    "--env", ",".join(f"{k}={v}" for k, v in env.items()), args.ollama_img, "serve"]
+        print("+", " ".join(self.cmd), flush=True)
+        with open(log_path, "w") as log:
+            self.proc = subprocess.Popen(self.cmd, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            self.wait_ready(args.startup_timeout)
+            if not requests.post(self.base + "/api/show", json={"model": model}, timeout=60).ok:
+                print(f"pulling {model}", flush=True)
+                r = requests.post(self.base + "/api/pull", json={"model": model, "stream": False},
+                                  timeout=args.startup_timeout)
+                if not r.ok or r.json().get("status") != "success":
+                    raise RuntimeError(f"pull failed: {r.text[:300]}")
+            start = time.time()
+            r = requests.post(self.base + "/api/generate", json={"model": model, "keep_alive": -1},
+                              timeout=args.startup_timeout)
+            if not r.ok:
+                raise RuntimeError(f"load failed: {r.text[:300]}")
+            self.load_s = time.time() - start
+            self.model = model
+            self.version = requests.get(self.base + "/api/version", timeout=10).json()["version"]
+        except BaseException:
+            self.stop()
+            raise
+
+    def wait_ready(self, max_wait):
+        start = time.time()
+        while time.time() - start < max_wait:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"ollama exited with {self.proc.returncode}; see {self.log_path}")
+            try:
+                if requests.get(self.base + "/api/version", timeout=5).ok:
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(1)
+        raise RuntimeError(f"ollama not ready after {max_wait}s; see {self.log_path}")
+
+    def log_stats(self):
+        """Memory the loaded model takes: weights, vision encoder, KV cache and buffers,
+        the number to compare with a local machine's RAM."""
+        ps = requests.get(self.base + "/api/ps", timeout=10).json().get("models", [])
+        m = next((x for x in ps if x["name"] == self.model or x["model"] == self.model), None)
+        if not m:
+            return {}
+        return {"loaded_gib": m["size"] / 2**30, "loaded_gpu_gib": m.get("size_vram", 0) / 2**30,
+                "context_length": m.get("context_length"), "digest": m.get("digest"),
+                "quantization": m.get("details", {}).get("quantization_level")}
+
+    def stop(self):
+        kill_tree(self.proc.pid)
+
+
 class Monitor(threading.Thread):
-    """Samples GPU, server process and KV-cache usage once a second."""
+    """Samples the GPU 5 times a second, server process and KV cache every second."""
 
     def __init__(self, gpus, pid, base):
         super().__init__(daemon=True)
         self.gpus, self.pid, self.base = gpus, pid, base
         self.samples, self.done = [], threading.Event()
-        self.procs = {}
+        self.procs, self.handles, self.energy_start = {}, [], None
+        if gpus:
+            import pynvml
+            self.nvml = pynvml
+            pynvml.nvmlInit()
+            self.handles = [pynvml.nvmlDeviceGetHandleByIndex(int(g)) if g.isdigit()
+                            else pynvml.nvmlDeviceGetHandleByUUID(g) for g in gpus]
+            self.energy_start = self.energy_j()
+
+    def energy_j(self):
+        """The GPUs' own energy counters, exact however short the run."""
+        return sum(self.nvml.nvmlDeviceGetTotalEnergyConsumption(h) for h in self.handles) / 1000
 
     def gpu_sample(self):
-        if not self.gpus:
+        if not self.handles:
             return {}
-        out = subprocess.check_output(
-            ["nvidia-smi", "-i", ",".join(self.gpus), "--format=csv,noheader,nounits",
-             "--query-gpu=memory.used,utilization.gpu,power.draw"], text=True, timeout=10)
-        rows = [[float(v) for v in line.split(",")] for line in out.strip().splitlines()]
-        return {"mem": sum(r[0] for r in rows) / 1024, "util": sum(r[1] for r in rows) / len(rows),
-                "power": sum(r[2] for r in rows)}
+        n, hs = self.nvml, self.handles
+        return {"mem": sum(n.nvmlDeviceGetMemoryInfo(h).used for h in hs) / 2**30,
+                "util": sum(n.nvmlDeviceGetUtilizationRates(h).gpu for h in hs) / len(hs),
+                "power": sum(n.nvmlDeviceGetPowerUsage(h) for h in hs) / 1000}
 
     def proc_sample(self):
         if not self.pid:
@@ -451,28 +579,29 @@ class Monitor(threading.Thread):
         return {"kv": max(map(float, vals)) * 100} if vals else {}
 
     def run(self):
+        tick = 0
         while not self.done.is_set():
-            s = {"t": time.time()}
-            for fn in (self.gpu_sample, self.proc_sample, self.kv_sample):
+            s = {}
+            slow = (self.proc_sample, self.kv_sample) if tick % 5 == 0 else ()
+            for fn in (self.gpu_sample, *slow):
                 try:
                     s.update(fn())
-                except (OSError, ValueError, subprocess.SubprocessError, psutil.Error,
-                        requests.RequestException):
+                except Exception:  # a missed sample must not end the test
                     pass
             self.samples.append(s)
-            self.done.wait(1)
+            tick += 1
+            self.done.wait(0.2)
 
     def summary(self):
+        joules = self.energy_j() - self.energy_start if self.handles else None
         self.done.set()
         self.join(timeout=20)
         col = lambda k: [s[k] for s in self.samples if k in s]
         mean = lambda v: sum(v) / len(v) if v else None
         peak = lambda v: max(v) if v else None
-        pw = [(s["t"], s["power"]) for s in self.samples if "power" in s]
-        joules = sum((t1 - t0) * (p0 + p1) / 2 for (t0, p0), (t1, p1) in zip(pw, pw[1:]))
         return {"gpu_mem_peak_gib": peak(col("mem")), "gpu_util_mean_pct": mean(col("util")),
                 "gpu_power_mean_w": mean(col("power")), "gpu_power_peak_w": peak(col("power")),
-                "gpu_energy_wh": joules / 3600 if len(pw) > 1 else None,
+                "gpu_energy_wh": None if joules is None else joules / 3600,
                 "kv_cache_peak_pct": peak(col("kv")), "cpu_ram_peak_gib": peak(col("rss")),
                 "cpu_mean_pct": mean(col("cpu")[1:])}
 
@@ -482,7 +611,8 @@ class Monitor(threading.Thread):
 async def ask(client, model, sample, prompt, args):
     row = {"id": sample["id"], "error": None, "text": ""}
     try:
-        url, row["w"], row["h"] = await asyncio.to_thread(encode_image, sample["path"], args.max_side)
+        url, row["w"], row["h"] = await asyncio.to_thread(encode_image, sample["path"],
+                                                           args.max_side, args.min_side)
         start, ttft, usage, finish, parts = time.perf_counter(), None, None, None, []
         stream = await client.chat.completions.create(
             model=model, temperature=0, max_tokens=args.max_tokens, stream=True,
@@ -506,37 +636,56 @@ async def ask(client, model, sample, prompt, args):
     return row
 
 
-async def run_inference(base, model, samples, prompt, args):
-    """First --latency-images one at a time (clean latency), the rest concurrently
-    (throughput). Every image is sent once, so caches never flatter a phase."""
+async def run_inference(base, model, samples, prompt, args, monitor):
+    """First --latency-images one at a time (clean latency), then the rest concurrently
+    (throughput, resources). Images then repeat until --min-load-s has passed, for a long
+    enough measurement; server caches are off. -> (latency rows, load rows, load seconds);
+    the first len(samples) rows are one answer per image, in order."""
     from openai import AsyncOpenAI
     async with AsyncOpenAI(base_url=base + "/v1", api_key=os.environ.get("OPENAI_API_KEY", "none"),
                            timeout=args.request_timeout, max_retries=0) as client:
         n = min(args.latency_images, len(samples))
         seq = [await ask(client, model, s, prompt, args) for s in samples[:n]]
-        sem = asyncio.Semaphore(args.concurrency)
-
-        async def limited(s):
-            async with sem:
-                return await ask(client, model, s, prompt, args)
-
+        monitor.start()
         start = time.perf_counter()
-        conc = await asyncio.gather(*(limited(s) for s in samples[n:]))
-        return seq, list(conc), time.perf_counter() - start
+        # A few endless workers, rather than waves, keep the load steady.
+        queue = iter([*enumerate(samples[n:])])
+        repeats = itertools.cycle(samples)
+        first, extra = [None] * len(samples[n:]), []
+
+        async def worker():
+            for i, s in queue:
+                first[i] = await ask(client, model, s, prompt, args)
+            while time.perf_counter() - start < args.min_load_s:
+                extra.append(await ask(client, model, next(repeats), prompt, args))
+
+        await asyncio.gather(*(worker() for _ in range(args.concurrency)))
+        return seq, first + extra, time.perf_counter() - start
 
 
-async def warm_up(base, model, args):
+async def warm_up(base, model, prompt, args):
+    """Compile kernels for several image shapes, one at a time then together."""
     from openai import AsyncOpenAI
-    buf = io.BytesIO()
-    Image.new("RGB", (448, 448), "gray").save(buf, "JPEG")
-    url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
-    async with AsyncOpenAI(base_url=base + "/v1", api_key=os.environ.get("OPENAI_API_KEY", "none"),
-                           timeout=args.request_timeout) as client:
+
+    async def one(client, size, shade):
+        buf = io.BytesIO()
+        Image.new("RGB", size, (shade, 128, 90)).save(buf, "JPEG")
+        url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
         await client.chat.completions.create(
-            model=model, max_tokens=16, extra_body=args.extra_body or None,
+            model=model, max_tokens=16, temperature=0, extra_body=args.extra_body or None,
             messages=[{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": url}},
-                {"type": "text", "text": "Describe."}]}])
+                {"type": "text", "text": prompt}]}])
+
+    long = max(448, args.min_side)
+    sizes = [(long, long), *((s, long) for s in range(140, long, 84)), *((long, s) for s in range(140, long, 84))]
+    async with AsyncOpenAI(base_url=base + "/v1", api_key=os.environ.get("OPENAI_API_KEY", "none"),
+                           timeout=args.request_timeout) as client:
+        for i, size in enumerate(sizes):
+            await one(client, size, i)
+        for k in range(2):
+            await asyncio.gather(*(one(client, sizes[i % len(sizes)], 100 + 50 * k + i)
+                                   for i in range(args.concurrency)))
 
 
 def speed_metrics(seq, conc, wall):
@@ -556,7 +705,7 @@ def speed_metrics(seq, conc, wall):
             "throughput_out_tok_per_s": sum(r["out_tokens"] for r in ok_conc) / wall if ok_conc else None,
             "mean_in_tokens": mean([r["in_tokens"] for r in everything]),
             "mean_out_tokens": mean([r["out_tokens"] for r in everything]),
-            "n_latency": len(ok_seq), "n_throughput": len(ok_conc)}
+            "n_latency": len(ok_seq), "n_throughput": len(ok_conc), "load_phase_s": wall}
 
 
 def add_common_args(p):
@@ -571,13 +720,19 @@ def add_common_args(p):
     g.add_argument("--limit", type=int, default=200, help="images to sample, 0 = all")
     g.add_argument("--seed", type=int, default=0)
     g.add_argument("--max-side", type=int, default=1120, help="longest image side sent to the model")
+    g.add_argument("--min-side", type=int, default=0, help="upscale smaller images to this longest side")
+    g.add_argument("--question", help="classification question, e.g. about shirt color")
+    g.add_argument("--merge", help="classes scored as one, e.g. red+pink+purple,white+gray")
     g.add_argument("--max-tokens", type=int, default=2048)
     g.add_argument("--latency-images", type=int, default=20)
+    g.add_argument("--min-load-s", type=float, default=30, help="minimum length of the concurrent phase")
     g.add_argument("--concurrency", type=int, default=8)
     g.add_argument("--request-timeout", type=float, default=300)
     g.add_argument("--max-model-len", type=int, default=8192)
     g.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     g.add_argument("--startup-timeout", type=int, default=1800)
+    g.add_argument("--ollama-models", default=f"{scratch}/ollama", help="Ollama model store")
+    g.add_argument("--ollama-img", default="/apps/ollama/0.40.6/ollama_0.40.6.sif")
     g.add_argument("--hf-home", default=os.environ.get("VLM_HF_HOME") or f"{scratch}/hf",
                    help="where missing weights download to")
     g.add_argument("--hf-caches", default=os.environ.get(
@@ -599,6 +754,8 @@ def main():
     p.add_argument("--box-format", choices=BOX_FORMATS, default=BOX_FORMATS[0])
     p.add_argument("--extra-body", type=json.loads, default={}, help="JSON added to each request")
     p.add_argument("--vllm-args", type=json.loads, default=[], help="JSON list of extra vllm flags")
+    p.add_argument("--backend", choices=("vllm", "ollama"), default="vllm",
+                   help="ollama: --model is an Ollama tag such as qwen3-vl:8b")
     p.add_argument("--ignore", type=json.loads, default=[], help="JSON list of HF files to skip")
     p.add_argument("--base-url", help="use a running server (no /v1) instead of starting one")
     add_common_args(p)
@@ -609,10 +766,10 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out / "result.json").unlink(missing_ok=True)  # never leave a stale success behind
     task, classes, samples = load_dataset(resolve_dataset(args), args.split)
-    samples.sort(key=lambda s: s["id"])
-    random.Random(args.seed).shuffle(samples)
-    samples = samples[:args.limit] if args.limit else samples
-    prompt = build_prompt(task, classes, args.box_format)
+    samples = pick_samples(samples, args)
+    if task == "classification" and (unknown := set(merge_map(args.merge)) - set(classes)):
+        sys.exit(f"--merge names unknown classes: {sorted(unknown)}")  # before loading a model
+    prompt = build_prompt(task, classes, args.box_format, args.question)
     print(f"{task}: {len(samples)} images, {len(classes)} classes", flush=True)
 
     server = monitor = None
@@ -620,13 +777,22 @@ def main():
         gpus, info = [], {}
         if args.base_url:
             base = args.base_url.rstrip("/").removesuffix("/v1")
+        elif args.backend == "ollama":
+            gpus = visible_gpus(args.gpus)
+            server = OllamaServer(args.model, args, gpus, out / "ollama.log")
+            base = server.base
+            info = {"ollama": server.version, "command": server.cmd,
+                    "gpu": subprocess.check_output(["nvidia-smi", "-i", ",".join(gpus),
+                                                    "--query-gpu=name", "--format=csv,noheader"],
+                                                   text=True).splitlines()[0] if gpus else "cpu"}
         else:
             gpus = visible_gpus(args.gpus)
             if len(gpus) < args.gpus:
                 sys.exit(f"needs {args.gpus} GPUs, {len(gpus)} visible")
             home, snap = ensure_model(args.model, args.hf_home, args.hf_caches.split(":"), args.ignore)
             vllm_args = ["--max-model-len", str(args.max_model_len),
-                         "--gpu-memory-utilization", str(args.gpu_memory_utilization), *args.vllm_args]
+                         "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+                         "--no-enable-prefix-caching", "--mm-processor-cache-gb", "0", *args.vllm_args]
             server = Server(args.model, vllm_args, home, gpus, args.startup_timeout,
                             out / "vllm.log", snap)
             base = server.base
@@ -635,22 +801,21 @@ def main():
                     "gpu": subprocess.check_output(["nvidia-smi", "-i", ",".join(gpus),
                                                     "--query-gpu=name", "--format=csv,noheader"],
                                                    text=True).splitlines()[0]}
-        asyncio.run(warm_up(base, args.model, args))
+        asyncio.run(warm_up(base, args.model, prompt, args))
         monitor = Monitor(gpus, server.proc.pid if server else None, base)
-        monitor.start()
-        seq, conc, wall = asyncio.run(run_inference(base, args.model, samples, prompt, args))
+        seq, conc, wall = asyncio.run(run_inference(base, args.model, samples, prompt, args, monitor))
         resources = monitor.summary()
         if server:
             resources.update(load_s=server.load_s, **server.log_stats())
         if resources["gpu_energy_wh"] is not None:
-            resources["gpu_energy_wh_per_image"] = resources["gpu_energy_wh"] / len(samples)
+            resources["gpu_energy_wh_per_image"] = resources["gpu_energy_wh"] / len(conc)
     finally:
         if monitor:
             monitor.done.set()
         if server:
             server.stop()
 
-    rows = seq + conc
+    rows = (seq + conc)[:len(samples)]  # repeats count for speed only
     parse_failures = 0
     for r, s in zip(rows, samples):
         if task == "detection":
@@ -658,7 +823,8 @@ def main():
                 parse_detections(r["text"], args.box_format, r["w"], r["h"])
             r.update(preds=preds, gts=s["gts"])
         else:
-            r.update(pred=None if r["error"] else parse_class(r["text"], classes), label=s["label"])
+            r.update(pred=None if r["error"] else parse_class(r["text"], classes), label=s["label"],
+                     groups=s.get("groups", []))
             ok = r["error"] or r["pred"] is not None
         r["parse_ok"] = bool(ok)
         parse_failures += not ok
@@ -671,11 +837,13 @@ def main():
     result = {
         "model": args.model, "task": task, "n_images": len(rows), "classes": classes,
         # Failed requests stay in the accuracy numbers, as empty predictions.
-        "accuracy": (detection_metrics if task == "detection" else classification_metrics)(rows, classes),
+        "accuracy": detection_metrics(rows, classes) if task == "detection"
+        else classification_metrics(rows, classes, args.merge),
         "speed": speed_metrics(seq, conc, wall), "resources": resources,
         "health": {"request_errors": errors, "parse_failures": parse_failures,
                    "truncated": sum(r.get("finish") == "length" for r in rows)},
-        "info": {**info, "gpus": len(gpus), "prompt": prompt, "job": os.environ.get("SLURM_JOB_ID"),
+        "info": {**info, "gpus": len(gpus), "prompt": prompt, "data": fingerprint(samples),
+                 "job": os.environ.get("SLURM_JOB_ID"),
                  "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z")},
         "settings": vars(args)}
     tmp = out / "result.json.tmp"

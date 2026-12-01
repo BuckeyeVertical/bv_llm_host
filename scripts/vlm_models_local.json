@@ -1,0 +1,32 @@
+{
+  "_comment": "Ollama builds for running locally (target: Jetson AGX Orin 64 GB, about 40 GB for the VLM). Use with VLM_MODELS_FILE=scripts/vlm_models_local.json; model is an Ollama tag. params_b: total parameters; active_b: parameters used per token (MoE), for speed estimates. reasoning_effort none turns thinking off through Ollama's OpenAI endpoint (\"think\": false is ignored there).",
+  "models": [
+    {"model": "qwen3-vl:2b-instruct", "params_b": 2.1, "backend": "ollama"},
+    {"model": "qwen3-vl:4b-instruct", "params_b": 4.4, "backend": "ollama"},
+    {"model": "qwen3.5:4b", "params_b": 4.7, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen3.5:4b-q8_0", "params_b": 4.7, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "gemma4:e4b", "params_b": 7.5, "active_b": 4.0, "backend": "ollama", "box_format": "norm1000_yxyx", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen2.5vl:7b", "params_b": 8.3, "backend": "ollama", "box_format": "abs_xyxy"},
+    {"model": "qwen3-vl:8b-instruct", "params_b": 8.8, "backend": "ollama"},
+    {"model": "ministral-3:8b", "params_b": 8.9, "backend": "ollama"},
+    {"model": "qwen3.5:9b", "params_b": 9.7, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen3.5:9b-q8_0", "params_b": 9.7, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "gemma4:12b", "params_b": 12.0, "backend": "ollama", "box_format": "norm1000_yxyx", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "ministral-3:14b", "params_b": 13.9, "backend": "ollama"},
+    {"model": "mistral-small3.2:24b", "params_b": 24.0, "backend": "ollama"},
+    {"model": "gemma4:26b", "params_b": 25.8, "active_b": 4.0, "backend": "ollama", "box_format": "norm1000_yxyx", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen3.5:27b", "params_b": 27.8, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen3.6:27b", "params_b": 27.8, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen3.8:27b", "params_b": 27.8, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen3.8:27b-q8_0", "params_b": 27.8, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen3-vl:30b-a3b-instruct", "params_b": 31.1, "active_b": 3.0, "backend": "ollama"},
+    {"model": "qwen3-vl:30b-a3b-instruct-q8_0", "params_b": 31.1, "active_b": 3.0, "backend": "ollama"},
+    {"model": "gemma4:31b", "params_b": 31.3, "backend": "ollama", "box_format": "norm1000_yxyx", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "gemma4:31b-it-q8_0", "params_b": 31.3, "backend": "ollama", "box_format": "norm1000_yxyx", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen3-vl:32b-instruct", "params_b": 33.4, "backend": "ollama"},
+    {"model": "qwen2.5vl:32b", "params_b": 33.5, "backend": "ollama", "box_format": "abs_xyxy"},
+    {"model": "nemotron3:33b", "params_b": 33.0, "active_b": 3.0, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen3.5:35b", "params_b": 36.0, "active_b": 3.0, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}},
+    {"model": "qwen3.6:35b", "params_b": 36.0, "active_b": 3.0, "backend": "ollama", "extra_body": {"reasoning_effort": "none"}}
+  ]
+}

@@ -68,18 +68,56 @@ Multi-GPU: `scripts/submit.sh vllm --gpus-per-node=2` with
 
 ## VLM benchmark (Ascend)
 
+Which VLM best names the color of a person's shirt, given detector-style crops? First make the
+labeled test set (about 300 crops, labeled by hand in a local web page):
+
 ```bash
-# once: ROBOFLOW_API_KEY=... in ~/.bv_llm_host/secrets.env (chmod 600)
-mkdir -p logs
-VLM_DATASET=workspace/project/1 sbatch slurm/vlm_benchmark.sbatch --limit 20 --models Qwen/Qwen3-VL-2B-Instruct  # try one first
-VLM_DATASET=workspace/project/1 sbatch slurm/vlm_benchmark.sbatch
+module load vllm/0.23.0
+DIR=/fs/scratch/PAS3560/$USER/shirt_colors
+python scripts/shirt_labels.py make --coco <roboflow coco export> --out $DIR
+# copy $DIR/label.html to a laptop, label, copy labels.json back to $DIR
+python scripts/shirt_labels.py build --out $DIR --labels $DIR/labels.json
 ```
 
-Tests every model in `scripts/vlm_models.json` (up to 60B parameters) on a Roboflow detection or
-single-label classification dataset and writes `results/vlm/<dataset>/report.md` and `results.csv`
-(accuracy, speed, resource usage). Resubmit to continue after walltime. `scripts/vlm_test.py` tests
-a single model; `vlm_benchmark.py --download-only` fetches weights ahead of time. Weights go to
-`VLM_HF_HOME` (default `/fs/scratch/$OSC_ACCOUNT/$USER/hf`).
+Then run every model in `scripts/vlm_models.json` (up to 60B parameters):
+
+```bash
+mkdir -p logs
+sbatch slurm/vlm_benchmark.sbatch --limit 20 --models Qwen/Qwen3-VL-2B-Instruct   # try one first
+sbatch slurm/vlm_benchmark.sbatch
+```
+
+Results: `results/vlm/shirt_colors/report.md` and `results.csv` (accuracy, speed, resource usage).
+Resubmit to continue after walltime. `scripts/vlm_test.py` tests a single model;
+`VLM_DATASET=workspace/project/version` runs any Roboflow detection or classification dataset.
+Weights go to `VLM_HF_HOME` (default `/fs/scratch/$OSC_ACCOUNT/$USER/hf`).
+
+### Local builds (Ollama, e.g. a 64 GB Jetson)
+
+`scripts/vlm_models_local.json` lists the quantized Ollama builds (Q4_K_M and Q8_0) that run on
+a local machine. They run through OSC's Ollama container, one request at a time; the report adds
+the memory each loaded model takes. Models download to `/fs/scratch/$OSC_ACCOUNT/$USER/ollama`.
+
+```bash
+VLM_MODELS_FILE=$PWD/scripts/vlm_models_local.json VLM_OUT=$PWD/results/vlm/shirt_heridal_local \
+SHIRT_DIR=/fs/scratch/$OSC_ACCOUNT/$USER/shirt_heridal_auto \
+sbatch slurm/vlm_benchmark.sbatch --concurrency 1 --min-load-s 0 --merge red+pink+purple,white+gray
+```
+
+To measure speed on the device itself, copy `shirt_heridal_auto/dataset` and `scripts/vlm_test.py`
+there (needs `pip install openai requests pillow psutil`), then:
+
+```bash
+ollama pull qwen3.5:9b
+OLLAMA_CONTEXT_LENGTH=8192 OLLAMA_NUM_PARALLEL=1 ollama serve &
+python3 vlm_test.py --base-url http://127.0.0.1:11434 --model qwen3.5:9b \
+  --extra-body '{"reasoning_effort": "none"}' --dataset-dir dataset --limit 0 --min-side 448 \
+  --concurrency 1 --min-load-s 0 --merge red+pink+purple,white+gray --out results/qwen3.5-9b \
+  --question "What color is the top (shirt or jacket) of the person in the middle of this drone image crop? Count teal and turquoise as blue. Answer unclear if the color cannot be determined."
+```
+
+`reasoning_effort: none` turns thinking off for Qwen3.5/3.6/3.8, Gemma 4 and Nemotron 3 (Ollama's
+OpenAI endpoint ignores `think: false`). Watch memory with `tegrastats` on a Jetson.
 
 ## Public access (no OSC account needed)
 
