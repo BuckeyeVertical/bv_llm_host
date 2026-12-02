@@ -48,6 +48,22 @@ Raise `max_tokens`, or turn thinking off per request with
   (chmod 600) and accepted terms on huggingface.co.
 - Downloads use the job's time. For big models run `scripts/download.sh <model>` first.
 
+## Models that need a newer vLLM
+
+Some new models need a newer vLLM than OSC's module. Their profile sets `VLLM_VERSION` (for example
+`0.34.0` or `nightly`), and the job then uses the venv `$VLLM_VENVS/vllm-<version>`. Build it in a CPU
+job, on scratch (a vLLM venv is ~30k files, more than most project quotas on `/fs/ess` allow):
+
+```bash
+python -m venv --without-pip $VLLM_VENVS/vllm-0.34.0
+python -m pip --python $VLLM_VENVS/vllm-0.34.0/bin/python install vllm==0.34.0
+# nightly: install -U --pre vllm --extra-index-url https://wheels.vllm.ai/nightly
+```
+
+These venvs compile some GPU kernels on first start, which needs a CUDA toolkit with the same major
+version as the venv's torch (`python -c 'import torch; print(torch.version.cuda)'`). Set `CUDA_MODULE`
+to that module (`module spider cuda`).
+
 ## Clusters without modules (Pitzer)
 
 - vLLM: build a venv once, in a CPU batch job (`ensurepip` hangs on scratch, and login nodes

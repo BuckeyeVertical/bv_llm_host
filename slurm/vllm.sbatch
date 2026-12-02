@@ -9,12 +9,17 @@ load_secrets
 # vllm requires VLLM_API_KEY on /v1/* when it is set. Only public jobs need a key.
 [[ "$EXPOSE" == funnel ]] || unset VLLM_API_KEY
 
-# OSC's module where the cluster has one (Ascend, Cardinal), else your own venv (Pitzer).
+# OSC's module when it has this version, else your own venv (Pitzer, or a newer vLLM).
 if module is-avail "vllm/$VLLM_VERSION" 2>/dev/null; then
   module load "vllm/$VLLM_VERSION"
 else
-  : "${VLLM_VENV:?no vllm/$VLLM_VERSION module on this cluster; set VLLM_VENV (docs/notes.md)}"
-  source "$VLLM_VENV/bin/activate"
+  venv="${VLLM_VENV:-${VLLM_VENVS:+$VLLM_VENVS/vllm-$VLLM_VERSION}}"
+  [[ -d "$venv" ]] || { echo "no vllm/$VLLM_VERSION module and no venv for it; set VLLM_VENV or VLLM_VENVS (docs/notes.md)" >&2; exit 1; }
+  source "$venv/bin/activate"
+  # FlashInfer compiles kernels on first use: it needs a full CUDA toolkit matching the venv's torch,
+  # and nvcc rejects the Intel compiler some clusters load by default.
+  [[ -z "${CUDA_MODULE:-}" ]] || module load "$CUDA_MODULE"
+  export CC=gcc CXX=g++
 fi
 
 # Weights: OSC's shared cache if it has the model, else HF_CACHE (downloaded on first use).
